@@ -50,7 +50,6 @@ jobs:
             exit 1
           fi
 
-          # Fix missing mach_time.h header in k.mm
           python3 - << 'PY'
           p = "src_build/k.mm"
           txt = open(p, "r", encoding="utf-8", errors="ignore").read()
@@ -75,6 +74,7 @@ jobs:
           mkdir -p src_build/KittyMemory
           cp /tmp/KittyMemory/KittyMemory/*.hpp src_build/KittyMemory/ 2>/dev/null || true
           cp /tmp/KittyMemory/KittyMemory/*.h src_build/KittyMemory/ 2>/dev/null || true
+          cp /tmp/KittyMemory/KittyMemory/KittyMemory.cpp src_build/KittyMemory/ 2>/dev/null || true
           cp /tmp/KittyMemory/KittyMemory/KittyMemory.mm src_build/KittyMemory/ 2>/dev/null || true
           cp /tmp/KittyMemory/KittyMemory/MemoryPatch.cpp src_build/KittyMemory/ 2>/dev/null || true
           cp /tmp/KittyMemory/KittyMemory/KittyUtils.cpp src_build/KittyMemory/ 2>/dev/null || true
@@ -166,14 +166,58 @@ jobs:
             fi
           done
 
+          # Compile KittyMemory core (try official .cpp/.mm, fallback to native Mach VM implementation)
+          if [ -f "src_build/KittyMemory/KittyMemory.cpp" ]; then
+            clang++ $CXX_FLAGS -c src_build/KittyMemory/KittyMemory.cpp -o "$OBJ_DIR/KittyMemory.o" || rm -f "$OBJ_DIR/KittyMemory.o"
+          elif [ -f "src_build/KittyMemory/KittyMemory.mm" ]; then
+            clang++ $CXX_FLAGS -fobjc-arc -c src_build/KittyMemory/KittyMemory.mm -o "$OBJ_DIR/KittyMemory.o" || rm -f "$OBJ_DIR/KittyMemory.o"
+          fi
+
+          if [ ! -f "$OBJ_DIR/KittyMemory.o" ]; then
+            echo "Generating iOS Mach VM fallback for KittyMemory::memRead/memWrite..."
+            python3 - << 'PY'
+          hdr = open("src_build/KittyMemory/KittyMemory.hpp", "r", errors="ignore").read()
+          use_status = "Memory_Status memWrite" in hdr
+          ret_type = "Memory_Status" if use_status else "bool"
+          ok_val = "Memory_Status::SUCCESS" if use_status else "true"
+          fail_val = "Memory_Status::FAILED" if use_status else "false"
+          code = f'''#include "KittyMemory.hpp"
+          #include <mach/mach.h>
+          #include <mach/vm_map.h>
+          #include <libkern/OSCacheControl.h>
+
+          namespace KittyMemory {{
+          bool memRead(uintptr_t address, void *buffer, size_t len) {{
+              if (!address || !buffer || !len) return false;
+              vm_size_t outSize = 0;
+              return vm_read_overwrite(mach_task_self(), (vm_address_t)address, (vm_size_t)len, (vm_address_t)buffer, &outSize) == KERN_SUCCESS && outSize == len;
+          }}
+
+          {ret_type} memWrite(uintptr_t address, const void *buffer, size_t len) {{
+              if (!address || !buffer || !len) return {fail_val};
+              mach_port_t task = mach_task_self();
+              if (vm_protect(task, (vm_address_t)address, (vm_size_t)len, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS)
+                  return {fail_val};
+              if (vm_write(task, (vm_address_t)address, (vm_offset_t)buffer, (mach_msg_type_number_t)len) != KERN_SUCCESS)
+                  return {fail_val};
+              vm_protect(task, (vm_address_t)address, (vm_size_t)len, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+              sys_icache_invalidate((void *)address, len);
+              return {ok_val};
+          }}
+          }}
+          '''
+          open("src_build/KittyMemory/KittyMemory_fallback.cpp", "w").write(code)
+          PY
+            clang++ $CXX_FLAGS -c src_build/KittyMemory/KittyMemory_fallback.cpp -o "$OBJ_DIR/KittyMemory.o"
+          fi
+
           # Compile Obj-C++
           for f in \
             src_build/compat_rt.mm \
             src_build/k.mm \
             src_build/ModernMenu.mm \
             src_build/AuthSecurity.mm \
-            src_build/imgui/imgui_impl_metal.mm \
-            src_build/KittyMemory/KittyMemory.mm; do
+            src_build/imgui/imgui_impl_metal.mm; do
             if [ -f "$f" ]; then
               base=$(basename "$f" .mm)
               clang++ $CXX_FLAGS -fobjc-arc -c "$f" -o "$OBJ_DIR/${base}.o"
