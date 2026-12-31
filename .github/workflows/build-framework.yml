@@ -1,0 +1,79 @@
+name: Build Zyvont Framework
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-framework:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract source zip if present
+        run: |
+          mkdir -p src_build
+          if [ -f "zyvont_v3_final_ready.zip" ]; then
+            unzip -o zyvont_v3_final_ready.zip -d src_build
+          else
+            cp -R . src_build/
+          fi
+
+      - name: Create Framework Info.plist
+        run: |
+          mkdir -p src_build/FrameworkSupport
+          cat << 'EOF' > src_build/FrameworkSupport/Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>ZyvontMenu</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.zyvont.menu.framework</string>
+            <key>CFBundleName</key>
+            <string>ZyvontMenu</string>
+            <key>CFBundlePackageType</key>
+            <string>FMWK</string>
+            <key>CFBundleShortVersionString</key>
+            <string>3.0</string>
+            <key>CFBundleVersion</key>
+            <string>1</string>
+            <key>MinimumOSVersion</key>
+            <string>14.0</string>
+          </dict>
+          </plist>
+          EOF
+
+      - name: Compile ZyvontMenu.framework (arm64)
+        run: |
+          OUT_DIR="build_out/ZyvontMenu.framework"
+          mkdir -p "$OUT_DIR"
+
+          # کامپایل فایل‌های Objective-C++ اصلی منو و امنیت
+          clang++ -fobjc-arc -std=gnu++17 \
+            -arch arm64 \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -miphoneos-version-min=14.0 \
+            -dynamiclib \
+            -install_name @rpath/ZyvontMenu.framework/ZyvontMenu \
+            -Isrc_build \
+            -framework UIKit -framework Foundation -framework Metal -framework MetalKit \
+            -framework QuartzCore -framework CoreGraphics -framework Security \
+            src_build/ModernMenu.mm src_build/AuthSecurity.mm \
+            -o "$OUT_DIR/ZyvontMenu"
+
+          cp src_build/FrameworkSupport/Info.plist "$OUT_DIR/Info.plist"
+
+          # کپی بنر و لوگو داخل فریم‌ورک تا در ESign خالی نماند
+          if [ -d "src_build/assets" ]; then
+            cp -R src_build/assets "$OUT_DIR/assets"
+          fi
+
+      - name: Upload Framework Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZyvontMenu-Framework
+          path: build_out/ZyvontMenu.framework
