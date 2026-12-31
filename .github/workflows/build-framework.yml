@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   build-framework:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 10
     steps:
       - name: Checkout repository
@@ -25,7 +25,7 @@ jobs:
           if [ -f "zyvont_v3_final_ready.zip" ]; then
             unzip -q -o zyvont_v3_final_ready.zip -d src_build
           else
-            cp -R . src_build/
+            rsync -a --exclude='.git' --exclude='src_build' --exclude='build_out' ./ src_build/
           fi
 
       - name: Create Framework Info.plist
