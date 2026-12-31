@@ -28,6 +28,33 @@ jobs:
             rsync -a --exclude='.git' --exclude='src_build' --exclude='build_out' ./ src_build/
           fi
 
+      - name: Generate BannerArt.h from assets/banner.jpg
+        run: |
+          if [ -f "src_build/assets/banner.jpg" ]; then
+            python3 - << 'PY'
+          data = open("src_build/assets/banner.jpg", "rb").read()
+          with open("src_build/BannerArt.h", "w") as f:
+              f.write("#pragma once\n#include <stdint.h>\n#include <stddef.h>\n")
+              f.write("static const unsigned char kZyvontBannerJPG[] = {\n")
+              for i in range(0, len(data), 16):
+                  chunk = ", ".join(f"0x{b:02x}" for b in data[i:i+16])
+                  f.write(f"  {chunk},\n")
+              f.write("};\n")
+              f.write(f"static const size_t kZyvontBannerJPGSize = {len(data)};\n")
+              f.write(f"static const size_t kZyvontBannerJPGLen = {len(data)};\n")
+          PY
+          else
+            echo "Warning: assets/banner.jpg not found, creating empty BannerArt.h"
+            cat << 'EOF' > src_build/BannerArt.h
+          #pragma once
+          #include <stdint.h>
+          #include <stddef.h>
+          static const unsigned char kZyvontBannerJPG[] = { 0x00 };
+          static const size_t kZyvontBannerJPGSize = 0;
+          static const size_t kZyvontBannerJPGLen = 0;
+          EOF
+          fi
+
       - name: Create Framework Info.plist
         run: |
           mkdir -p src_build/FrameworkSupport
