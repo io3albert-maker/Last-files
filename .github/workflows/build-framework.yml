@@ -5,18 +5,25 @@ on:
   push:
     branches: [ main ]
 
+concurrency:
+  group: zyvont-framework-build
+  cancel-in-progress: true
+
 jobs:
   build-framework:
-    runs-on: macos-latest
+    runs-on: macos-14
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Extract source zip if present
         run: |
           mkdir -p src_build
           if [ -f "zyvont_v3_final_ready.zip" ]; then
-            unzip -o zyvont_v3_final_ready.zip -d src_build
+            unzip -q -o zyvont_v3_final_ready.zip -d src_build
           else
             cp -R . src_build/
           fi
@@ -52,8 +59,7 @@ jobs:
           OUT_DIR="build_out/ZyvontMenu.framework"
           mkdir -p "$OUT_DIR"
 
-          # کامپایل فایل‌های Objective-C++ اصلی منو و امنیت
-          clang++ -fobjc-arc -std=gnu++17 \
+          clang++ -O2 -fobjc-arc -std=gnu++17 \
             -arch arm64 \
             -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
             -miphoneos-version-min=14.0 \
@@ -67,7 +73,6 @@ jobs:
 
           cp src_build/FrameworkSupport/Info.plist "$OUT_DIR/Info.plist"
 
-          # کپی بنر و لوگو داخل فریم‌ورک تا در ESign خالی نماند
           if [ -d "src_build/assets" ]; then
             cp -R src_build/assets "$OUT_DIR/assets"
           fi
