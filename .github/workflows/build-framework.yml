@@ -5,74 +5,176 @@ on:
   push:
     branches: [ main ]
 
+concurrency:
+  group: zyvont-framework-build
+  cancel-in-progress: true
+
 jobs:
   build-framework:
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     timeout-minutes: 15
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Cache Theos Toolchain & SDK
-        id: cache-theos
-        uses: actions/cache@v4
-        with:
-          path: ~/theos
-          key: theos-linux-v1
-
-      - name: Install Theos Toolchain & iOS SDK
-        if: steps.cache-theos.outputs.cache-hit != 'true'
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq curl xz-utils zstd unzip git perl fakeroot rsync
-          export THEOS="$HOME/theos"
-          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)" < /dev/null
-
-      - name: Extract source zip if present
+      - name: Extract ZYVONT source zip
         run: |
           mkdir -p src_build
-          if [ -f "zyvont_v3_final_ready.zip" ]; then
+          if [ -f "zyvont_v3_framework_ready.zip" ]; then
+            unzip -q -o zyvont_v3_framework_ready.zip -d src_build
+          elif [ -f "zyvont_v3_final_ready.zip" ]; then
             unzip -q -o zyvont_v3_final_ready.zip -d src_build
           else
-            rsync -a --exclude='.git' --exclude='src_build' --exclude='build_out' ./ src_build/
+            echo "Error: ZYVONT source zip not found!"
+            exit 1
           fi
 
-      - name: Generate BannerArt.h from assets/banner.jpg
+      - name: Fetch ImGui, fishhook, and KittyMemory
         run: |
-          if [ -f "src_build/assets/banner.jpg" ]; then
-            python3 - << 'PY'
-          data = open("src_build/assets/banner.jpg", "rb").read()
-          with open("src_build/BannerArt.h", "w") as f:
-              f.write("#pragma once\n#include <stdint.h>\n#include <stddef.h>\n")
-              f.write("static const unsigned char kZyvontBannerJPG[] = {\n")
-              for i in range(0, len(data), 16):
-                  chunk = ", ".join(f"0x{b:02x}" for b in data[i:i+16])
-                  f.write(f"  {chunk},\n")
-              f.write("};\n")
-              f.write(f"static const size_t kZyvontBannerJPGSize = {len(data)};\n")
-              f.write(f"static const size_t kZyvontBannerJPGLen = {len(data)};\n")
+          # 1) ImGui v1.90.9 (Metal backend)
+          git clone --depth 1 --branch v1.90.9 https://github.com/ocornut/imgui.git /tmp/imgui
+          mkdir -p src_build/imgui
+          cp /tmp/imgui/*.h src_build/imgui/
+          cp /tmp/imgui/imgui.cpp /tmp/imgui/imgui_draw.cpp /tmp/imgui/imgui_tables.cpp /tmp/imgui/imgui_widgets.cpp src_build/imgui/
+          cp /tmp/imgui/backends/imgui_impl_metal.h /tmp/imgui/backends/imgui_impl_metal.mm src_build/imgui/
+
+          # 2) fishhook
+          git clone --depth 1 https://github.com/facebook/fishhook.git /tmp/fishhook
+          mkdir -p src_build/fishhook
+          cp /tmp/fishhook/fishhook.h /tmp/fishhook/fishhook.c src_build/fishhook/
+
+          # 3) KittyMemory (iOS files only)
+          git clone --depth 1 https://github.com/MJx0/KittyMemory.git /tmp/KittyMemory
+          mkdir -p src_build/KittyMemory
+          cp /tmp/KittyMemory/KittyMemory/*.hpp src_build/KittyMemory/ 2>/dev/null || true
+          cp /tmp/KittyMemory/KittyMemory/*.h src_build/KittyMemory/ 2>/dev/null || true
+          cp /tmp/KittyMemory/KittyMemory/KittyMemory.mm src_build/KittyMemory/ 2>/dev/null || true
+          cp /tmp/KittyMemory/KittyMemory/MemoryPatch.cpp src_build/KittyMemory/ 2>/dev/null || true
+          cp /tmp/KittyMemory/KittyMemory/KittyUtils.cpp src_build/KittyMemory/ 2>/dev/null || true
+
+      - name: Generate font.h and fallback BannerArt.h
+        run: |
+          python3 - << 'PY'
+          import os
+
+          # Generate font.h if missing
+          if not os.path.exists("src_build/font.h"):
+              font_candidates = [
+                  "/System/Library/Fonts/Supplemental/Arial.ttf",
+                  "/System/Library/Fonts/Supplemental/Tahoma.ttf",
+              ]
+              fdata = b"\x00\x00\x00\x00"
+              for fp in font_candidates:
+                  if os.path.exists(fp):
+                      fdata = open(fp, "rb").read()
+                      print(f"Using system font: {fp} ({len(fdata)} bytes)")
+                      break
+              with open("src_build/font.h", "w") as f:
+                  f.write("#pragma once\nstatic const unsigned char Custom[] = {\n")
+                  for i in range(0, len(fdata), 20):
+                      f.write("  " + ",".join(str(b) for b in fdata[i:i+20]) + ",\n")
+                  f.write("};\n")
+
+          # Generate BannerArt.h if missing
+          if not os.path.exists("src_build/BannerArt.h"):
+              def arr(name, path):
+                  d = open(path, "rb").read() if os.path.exists(path) else b"\x00"
+                  lines = [f"static const unsigned char {name}[] = {{"]
+                  for i in range(0, len(d), 16):
+                      lines.append("  " + ", ".join(f"0x{b:02x}" for b in d[i:i+16]) + ",")
+                  lines.append("};")
+                  return "\n".join(lines)
+              with open("src_build/BannerArt.h", "w") as f:
+                  f.write("#pragma once\n#include <stdint.h>\n#include <stddef.h>\n")
+                  f.write(arr("kZyvontBannerJPG", "src_build/assets/banner.jpg") + "\n")
+                  f.write(arr("kZyvontLogoJPG", "src_build/assets/logo.jpg") + "\n")
           PY
-          else
-            echo "Warning: assets/banner.jpg not found, creating empty BannerArt.h"
-            cat << 'EOF' > src_build/BannerArt.h
-          #pragma once
-          #include <stdint.h>
-          #include <stddef.h>
-          static const unsigned char kZyvontBannerJPG[] = { 0x00 };
-          static const size_t kZyvontBannerJPGSize = 0;
-          static const size_t kZyvontBannerJPGLen = 0;
-          EOF
+
+      - name: Inspect and prepare HideMenu-v3.zip
+        run: |
+          mkdir -p hidemenu_src build_out/Extras
+          if [ -f "HideMenu-v3.zip" ]; then
+            unzip -q -o HideMenu-v3.zip -d hidemenu_src
+            echo "=== HideMenu-v3.zip contents ==="
+            find hidemenu_src -maxdepth 4 -type f
           fi
 
-      - name: Create Framework Info.plist
+      - name: Compile ZyvontMenu.framework (arm64)
         run: |
-          mkdir -p src_build/FrameworkSupport
-          cat << 'EOF' > src_build/FrameworkSupport/Info.plist
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          OUT_DIR="build_out/ZyvontMenu.framework"
+          OBJ_DIR="obj_build"
+          mkdir -p "$OUT_DIR" "$OBJ_DIR"
+
+          COMMON_FLAGS="-O2 -arch arm64 -isysroot $SDK -miphoneos-version-min=14.0 -fvisibility=hidden -DkNO_KEYSTONE -Wno-everything -Isrc_build -Isrc_build/Hook -Isrc_build/imgui -Isrc_build/KittyMemory"
+
+          # Compile C files
+          clang $COMMON_FLAGS -c src_build/fishhook/fishhook.c -o "$OBJ_DIR/fishhook.o"
+
+          # Compile Obj-C files
+          clang $COMMON_FLAGS -fobjc-arc -c src_build/Stream/HeeeNoScreenShotView.m -o "$OBJ_DIR/HeeeNoScreenShotView.o"
+
+          # Compile C++ files
+          for f in \
+            src_build/CheatState/CheatState.cpp \
+            src_build/imgui/imgui.cpp \
+            src_build/imgui/imgui_draw.cpp \
+            src_build/imgui/imgui_tables.cpp \
+            src_build/imgui/imgui_widgets.cpp \
+            src_build/KittyMemory/MemoryPatch.cpp \
+            src_build/KittyMemory/KittyUtils.cpp; do
+            if [ -f "$f" ]; then
+              base=$(basename "$f" .cpp)
+              clang++ $COMMON_FLAGS -std=gnu++17 -c "$f" -o "$OBJ_DIR/${base}.o"
+            fi
+          done
+
+          # Compile Obj-C++ files
+          for f in \
+            src_build/k.mm \
+            src_build/ModernMenu.mm \
+            src_build/AuthSecurity.mm \
+            src_build/imgui/imgui_impl_metal.mm \
+            src_build/KittyMemory/KittyMemory.mm; do
+            if [ -f "$f" ]; then
+              base=$(basename "$f" .mm)
+              clang++ $COMMON_FLAGS -fobjc-arc -std=gnu++17 -c "$f" -o "$OBJ_DIR/${base}.o"
+            fi
+          done
+
+          # Optional: merge pure ObjC/ObjC++ files from HideMenu-v3.zip if present (without Logos %hook)
+          if [ -d "hidemenu_src" ]; then
+            for hf in $(find hidemenu_src -type f \( -name "*.m" -o -name "*.mm" \)); do
+              if ! grep -q "%hook" "$hf"; then
+                echo "Merging HideMenu source: $hf"
+                hname="hm_$(basename "$hf" | tr '.' '_')"
+                if [[ "$hf" == *.mm ]]; then
+                  clang++ $COMMON_FLAGS -fobjc-arc -std=gnu++17 -c "$hf" -o "$OBJ_DIR/${hname}.o" || true
+                else
+                  clang $COMMON_FLAGS -fobjc-arc -c "$hf" -o "$OBJ_DIR/${hname}.o" || true
+                fi
+              else
+                echo "Note: $hf uses Logos (%hook); needs Theos or ObjC runtime conversion."
+              fi
+            done
+            # Copy any prebuilt dylib/framework from HideMenu-v3.zip into Extras
+            find hidemenu_src -name "*.dylib" -exec cp {} build_out/Extras/ \; || true
+          fi
+
+          # Link into ZyvontMenu.framework
+          clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 \
+            -dynamiclib \
+            -install_name @rpath/ZyvontMenu.framework/ZyvontMenu \
+            -Wl,-headerpad,0x2000 \
+            -framework UIKit -framework Foundation -framework Metal -framework MetalKit \
+            -framework Security -framework QuartzCore -framework CoreGraphics -framework AdSupport \
+            "$OBJ_DIR"/*.o \
+            -o "$OUT_DIR/ZyvontMenu"
+
+          # Create Framework Info.plist
+          cat << 'EOF' > "$OUT_DIR/Info.plist"
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -95,40 +197,10 @@ jobs:
           </plist>
           EOF
 
-      - name: Compile ZyvontMenu.framework (arm64)
-        run: |
-          TOOLCHAIN="$HOME/theos/toolchain/linux/iphone"
-          export PATH="$TOOLCHAIN/bin:$PATH"
-
-          SDK="$(ls -d "$HOME"/theos/sdks/iPhoneOS*.sdk | sort -V | tail -n 1)"
-          echo "Using SDK: $SDK"
-
-          OUT_DIR="build_out/ZyvontMenu.framework"
-          mkdir -p "$OUT_DIR"
-
-          "$TOOLCHAIN/bin/clang++" -O2 -fobjc-arc -std=gnu++17 -stdlib=libc++ \
-            -target arm64-apple-ios14.0 \
-            -isysroot "$SDK" \
-            -dynamiclib \
-            -install_name @rpath/ZyvontMenu.framework/ZyvontMenu \
-            -Isrc_build \
-            -framework UIKit -framework Foundation -framework Metal -framework MetalKit \
-            -framework QuartzCore -framework CoreGraphics -framework Security \
-            src_build/ModernMenu.mm src_build/AuthSecurity.mm \
-            -o "$OUT_DIR/ZyvontMenu"
-
-          if command -v ldid >/dev/null 2>&1; then
-            ldid -S "$OUT_DIR/ZyvontMenu"
-          fi
-
-          cp src_build/FrameworkSupport/Info.plist "$OUT_DIR/Info.plist"
-
-          if [ -d "src_build/assets" ]; then
-            cp -R src_build/assets "$OUT_DIR/assets"
-          fi
+          cp -R src_build/assets "$OUT_DIR/assets" 2>/dev/null || true
 
       - name: Upload Framework Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ZyvontMenu-Framework
-          path: build_out/ZyvontMenu.framework
+          path: build_out
