@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-framework:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
@@ -15,6 +15,23 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+
+      - name: Cache Theos Toolchain & SDK
+        id: cache-theos
+        uses: actions/cache@v4
+        with:
+          path: ~/theos
+          key: theos-linux-v1
+
+      - name: Install Theos Toolchain & iOS SDK
+        if: steps.cache-theos.outputs.cache-hit != 'true'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl xz-utils zstd unzip git perl fakeroot rsync
+          export THEOS="$HOME/theos"
+          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)" < /dev/null
 
       - name: Extract source zip if present
         run: |
@@ -80,13 +97,18 @@ jobs:
 
       - name: Compile ZyvontMenu.framework (arm64)
         run: |
+          TOOLCHAIN="$HOME/theos/toolchain/linux/iphone"
+          export PATH="$TOOLCHAIN/bin:$PATH"
+
+          SDK="$(ls -d "$HOME"/theos/sdks/iPhoneOS*.sdk | sort -V | tail -n 1)"
+          echo "Using SDK: $SDK"
+
           OUT_DIR="build_out/ZyvontMenu.framework"
           mkdir -p "$OUT_DIR"
 
-          clang++ -O2 -fobjc-arc -std=gnu++17 \
-            -arch arm64 \
-            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
-            -miphoneos-version-min=14.0 \
+          "$TOOLCHAIN/bin/clang++" -O2 -fobjc-arc -std=gnu++17 -stdlib=libc++ \
+            -target arm64-apple-ios14.0 \
+            -isysroot "$SDK" \
             -dynamiclib \
             -install_name @rpath/ZyvontMenu.framework/ZyvontMenu \
             -Isrc_build \
@@ -94,6 +116,10 @@ jobs:
             -framework QuartzCore -framework CoreGraphics -framework Security \
             src_build/ModernMenu.mm src_build/AuthSecurity.mm \
             -o "$OUT_DIR/ZyvontMenu"
+
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -S "$OUT_DIR/ZyvontMenu"
+          fi
 
           cp src_build/FrameworkSupport/Info.plist "$OUT_DIR/Info.plist"
 
