@@ -5,14 +5,11 @@ on:
   push:
     branches: [ main ]
 
-concurrency:
-  group: zyvont-framework-build
-  cancel-in-progress: true
-
 jobs:
   build-framework:
-    runs-on: macos-15
-    timeout-minutes: 10
+    runs-on: macos-latest
+    timeout-minutes: 15
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
