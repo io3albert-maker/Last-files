@@ -36,7 +36,6 @@ jobs:
           else
             echo "CXX_INC=/usr/include/c++/v1" >> "$GITHUB_ENV"
           fi
-          echo "Using SDK: $SDK (v${SDK_VER:-14.5})"
 
       - name: Extract ZYVONT source zip
         run: |
@@ -58,7 +57,7 @@ jobs:
               open(p, "w", encoding="utf-8").write(txt)
           PY
 
-      - name: Fetch ImGui, fishhook, and KittyMemory
+      - name: Fetch ImGui, fishhook, and create lightweight iOS KittyMemory
         run: |
           git clone --depth 1 --branch v1.90.9 https://github.com/ocornut/imgui.git /tmp/imgui
           mkdir -p src_build/imgui
@@ -70,14 +69,124 @@ jobs:
           mkdir -p src_build/fishhook
           cp /tmp/fishhook/fishhook.h /tmp/fishhook/fishhook.c src_build/fishhook/
 
-          git clone --depth 1 https://github.com/MJx0/KittyMemory.git /tmp/KittyMemory
           mkdir -p src_build/KittyMemory
-          cp /tmp/KittyMemory/KittyMemory/*.hpp src_build/KittyMemory/ 2>/dev/null || true
-          cp /tmp/KittyMemory/KittyMemory/*.h src_build/KittyMemory/ 2>/dev/null || true
-          cp /tmp/KittyMemory/KittyMemory/KittyMemory.cpp src_build/KittyMemory/ 2>/dev/null || true
-          cp /tmp/KittyMemory/KittyMemory/KittyMemory.mm src_build/KittyMemory/ 2>/dev/null || true
-          cp /tmp/KittyMemory/KittyMemory/MemoryPatch.cpp src_build/KittyMemory/ 2>/dev/null || true
-          cp /tmp/KittyMemory/KittyMemory/KittyUtils.cpp src_build/KittyMemory/ 2>/dev/null || true
+
+          cat << 'EOF' > src_build/KittyMemory/KittyMemory.hpp
+          #pragma once
+          #include <cstdint>
+          #include <cstddef>
+          #include <mach/mach.h>
+
+          namespace KittyMemory {
+
+          inline bool memRead(uintptr_t address, void *buffer, size_t len) {
+              if (!address || !buffer || !len) return false;
+              vm_size_t outSize = 0;
+              return vm_read_overwrite(
+                  mach_task_self(),
+                  (vm_address_t)address,
+                  (vm_size_t)len,
+                  (vm_address_t)buffer,
+                  &outSize
+              ) == KERN_SUCCESS && outSize == len;
+          }
+
+          inline bool memWrite(uintptr_t address, const void *buffer, size_t len) {
+              if (!address || !buffer || !len) return false;
+              mach_port_t task = mach_task_self();
+              if (vm_protect(task, (vm_address_t)address, (vm_size_t)len, FALSE,
+                             VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+                  return false;
+              }
+              if (vm_write(task, (vm_address_t)address, (vm_offset_t)buffer,
+                           (mach_msg_type_number_t)len) != KERN_SUCCESS) {
+                  return false;
+              }
+              vm_protect(task, (vm_address_t)address, (vm_size_t)len, FALSE,
+                         VM_PROT_READ | VM_PROT_EXECUTE);
+              __builtin___clear_cache((char *)address, (char *)address + len);
+              return true;
+          }
+
+          } // namespace KittyMemory
+          EOF
+
+          cat << 'EOF' > src_build/KittyMemory/MemoryPatch.hpp
+          #pragma once
+          #include <cstdint>
+          #include <cstddef>
+          #include <cstring>
+          #include <string>
+          #include <vector>
+          #include "KittyMemory.hpp"
+
+          class MemoryPatch {
+          private:
+              uintptr_t _address = 0;
+              size_t _size = 0;
+              std::vector<uint8_t> _orig_code;
+              std::vector<uint8_t> _patch_code;
+
+              static int hexVal(char c) {
+                  if (c >= '0' && c <= '9') return c - '0';
+                  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                  return -1;
+              }
+
+          public:
+              MemoryPatch() = default;
+
+              MemoryPatch(uintptr_t absolute_address, const void *patch_code, size_t patch_size)
+                  : _address(absolute_address), _size(patch_size) {
+                  if (!_address || !patch_code || !_size) {
+                      _address = 0;
+                      _size = 0;
+                      return;
+                  }
+                  _orig_code.resize(_size);
+                  _patch_code.resize(_size);
+                  std::memcpy(_patch_code.data(), patch_code, _size);
+                  KittyMemory::memRead(_address, _orig_code.data(), _size);
+              }
+
+              static MemoryPatch createWithBytes(uintptr_t absolute_address, const void *patch_code, size_t patch_size) {
+                  return MemoryPatch(absolute_address, patch_code, patch_size);
+              }
+
+              static MemoryPatch createWithHex(uintptr_t absolute_address, std::string hex) {
+                  std::vector<uint8_t> bytes;
+                  int hi = -1;
+                  for (char c : hex) {
+                      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+                      int v = hexVal(c);
+                      if (v < 0) return MemoryPatch();
+                      if (hi < 0) {
+                          hi = v;
+                      } else {
+                          bytes.push_back((uint8_t)((hi << 4) | v));
+                          hi = -1;
+                      }
+                  }
+                  if (bytes.empty() || hi >= 0) return MemoryPatch();
+                  return MemoryPatch(absolute_address, bytes.data(), bytes.size());
+              }
+
+              bool isValid() const {
+                  return _address != 0 && _size > 0 && _patch_code.size() == _size;
+              }
+
+              bool Modify() {
+                  if (!isValid()) return false;
+                  return KittyMemory::memWrite(_address, _patch_code.data(), _size);
+              }
+
+              bool Restore() {
+                  if (!isValid() || _orig_code.size() != _size) return false;
+                  return KittyMemory::memWrite(_address, _orig_code.data(), _size);
+              }
+          };
+          EOF
 
       - name: Generate font.h, fallback BannerArt.h, and iOS runtime helper
         run: |
@@ -93,7 +202,6 @@ jobs:
               for fp in font_candidates:
                   if os.path.exists(fp):
                       fdata = open(fp, "rb").read()
-                      print(f"Using font: {fp} ({len(fdata)} bytes)")
                       break
               with open("src_build/font.h", "w") as f:
                   f.write("#pragma once\nstatic const unsigned char Custom[] = {\n")
@@ -131,7 +239,6 @@ jobs:
           mkdir -p hidemenu_src build_out/Extras
           if [ -f "HideMenu-v3.zip" ]; then
             unzip -q -o HideMenu-v3.zip -d hidemenu_src
-            echo "=== HideMenu-v3.zip contents ==="
             find hidemenu_src -maxdepth 4 -type f
           fi
 
@@ -157,59 +264,12 @@ jobs:
             src_build/imgui/imgui.cpp \
             src_build/imgui/imgui_draw.cpp \
             src_build/imgui/imgui_tables.cpp \
-            src_build/imgui/imgui_widgets.cpp \
-            src_build/KittyMemory/MemoryPatch.cpp \
-            src_build/KittyMemory/KittyUtils.cpp; do
+            src_build/imgui/imgui_widgets.cpp; do
             if [ -f "$f" ]; then
               base=$(basename "$f" .cpp)
               clang++ $CXX_FLAGS -c "$f" -o "$OBJ_DIR/${base}.o"
             fi
           done
-
-          # Compile KittyMemory core (try official .cpp/.mm, fallback to native Mach VM implementation)
-          if [ -f "src_build/KittyMemory/KittyMemory.cpp" ]; then
-            clang++ $CXX_FLAGS -c src_build/KittyMemory/KittyMemory.cpp -o "$OBJ_DIR/KittyMemory.o" || rm -f "$OBJ_DIR/KittyMemory.o"
-          elif [ -f "src_build/KittyMemory/KittyMemory.mm" ]; then
-            clang++ $CXX_FLAGS -fobjc-arc -c src_build/KittyMemory/KittyMemory.mm -o "$OBJ_DIR/KittyMemory.o" || rm -f "$OBJ_DIR/KittyMemory.o"
-          fi
-
-          if [ ! -f "$OBJ_DIR/KittyMemory.o" ]; then
-            echo "Generating iOS Mach VM fallback for KittyMemory::memRead/memWrite..."
-            python3 - << 'PY'
-          hdr = open("src_build/KittyMemory/KittyMemory.hpp", "r", errors="ignore").read()
-          use_status = "Memory_Status memWrite" in hdr
-          ret_type = "Memory_Status" if use_status else "bool"
-          ok_val = "Memory_Status::SUCCESS" if use_status else "true"
-          fail_val = "Memory_Status::FAILED" if use_status else "false"
-          code = f'''#include "KittyMemory.hpp"
-          #include <mach/mach.h>
-          #include <mach/vm_map.h>
-          #include <libkern/OSCacheControl.h>
-
-          namespace KittyMemory {{
-          bool memRead(uintptr_t address, void *buffer, size_t len) {{
-              if (!address || !buffer || !len) return false;
-              vm_size_t outSize = 0;
-              return vm_read_overwrite(mach_task_self(), (vm_address_t)address, (vm_size_t)len, (vm_address_t)buffer, &outSize) == KERN_SUCCESS && outSize == len;
-          }}
-
-          {ret_type} memWrite(uintptr_t address, const void *buffer, size_t len) {{
-              if (!address || !buffer || !len) return {fail_val};
-              mach_port_t task = mach_task_self();
-              if (vm_protect(task, (vm_address_t)address, (vm_size_t)len, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS)
-                  return {fail_val};
-              if (vm_write(task, (vm_address_t)address, (vm_offset_t)buffer, (mach_msg_type_number_t)len) != KERN_SUCCESS)
-                  return {fail_val};
-              vm_protect(task, (vm_address_t)address, (vm_size_t)len, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-              sys_icache_invalidate((void *)address, len);
-              return {ok_val};
-          }}
-          }}
-          '''
-          open("src_build/KittyMemory/KittyMemory_fallback.cpp", "w").write(code)
-          PY
-            clang++ $CXX_FLAGS -c src_build/KittyMemory/KittyMemory_fallback.cpp -o "$OBJ_DIR/KittyMemory.o"
-          fi
 
           # Compile Obj-C++
           for f in \
@@ -224,7 +284,7 @@ jobs:
             fi
           done
 
-          # Merge non-Logos sources from HideMenu-v3.zip if present
+          # Merge HideMenu-v3.zip sources if present
           if [ -d "hidemenu_src" ]; then
             for hf in $(find hidemenu_src -type f \( -name "*.m" -o -name "*.mm" \)); do
               if ! grep -q "%hook" "$hf"; then
@@ -235,14 +295,12 @@ jobs:
                 else
                   clang $C_FLAGS -fobjc-arc -c "$hf" -o "$OBJ_DIR/${hname}.o" || true
                 fi
-              else
-                echo "Note: $hf uses Logos (%hook)"
               fi
             done
             find hidemenu_src -name "*.dylib" -exec cp {} build_out/Extras/ \; || true
           fi
 
-          # Link Mach-O arm64 Framework with ld64.lld
+          # Link Mach-O arm64 Framework
           ld64.lld \
             -arch arm64 \
             -platform_version ios 14.0 "$SDK_VER" \
@@ -262,7 +320,6 @@ jobs:
           file "$OUT_DIR/ZyvontMenu"
           ls -lh "$OUT_DIR/ZyvontMenu"
 
-          # Create Framework Info.plist
           cat << 'EOF' > "$OUT_DIR/Info.plist"
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
