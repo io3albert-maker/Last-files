@@ -11,13 +11,32 @@ concurrency:
 
 jobs:
   build-framework:
-    runs-on: macos-15
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+
+      - name: Install fast iOS cross-compile tools (Clang + ld64.lld)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld libc++-dev libc++abi-dev fonts-dejavu-core unzip git python3
+
+      - name: Fetch iPhoneOS SDK
+        run: |
+          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+          SDK=$(ls -d /tmp/sdks/iPhoneOS*.sdk | sort -V | tail -n 1)
+          SDK_VER=$(basename "$SDK" | sed -E 's/iPhoneOS([0-9]+\.[0-9]+)\.sdk/\1/')
+          echo "SDK_PATH=$SDK" >> "$GITHUB_ENV"
+          echo "SDK_VER=${SDK_VER:-14.5}" >> "$GITHUB_ENV"
+          if [ -d "$SDK/usr/include/c++/v1" ]; then
+            echo "CXX_INC=$SDK/usr/include/c++/v1" >> "$GITHUB_ENV"
+          else
+            echo "CXX_INC=/usr/include/c++/v1" >> "$GITHUB_ENV"
+          fi
+          echo "Using SDK: $SDK (v${SDK_VER:-14.5})"
 
       - name: Extract ZYVONT source zip
         run: |
@@ -42,19 +61,16 @@ jobs:
 
       - name: Fetch ImGui, fishhook, and KittyMemory
         run: |
-          # 1) ImGui v1.90.9 (Metal backend)
           git clone --depth 1 --branch v1.90.9 https://github.com/ocornut/imgui.git /tmp/imgui
           mkdir -p src_build/imgui
           cp /tmp/imgui/*.h src_build/imgui/
           cp /tmp/imgui/imgui.cpp /tmp/imgui/imgui_draw.cpp /tmp/imgui/imgui_tables.cpp /tmp/imgui/imgui_widgets.cpp src_build/imgui/
           cp /tmp/imgui/backends/imgui_impl_metal.h /tmp/imgui/backends/imgui_impl_metal.mm src_build/imgui/
 
-          # 2) fishhook
           git clone --depth 1 https://github.com/facebook/fishhook.git /tmp/fishhook
           mkdir -p src_build/fishhook
           cp /tmp/fishhook/fishhook.h /tmp/fishhook/fishhook.c src_build/fishhook/
 
-          # 3) KittyMemory (iOS files only)
           git clone --depth 1 https://github.com/MJx0/KittyMemory.git /tmp/KittyMemory
           mkdir -p src_build/KittyMemory
           cp /tmp/KittyMemory/KittyMemory/*.hpp src_build/KittyMemory/ 2>/dev/null || true
@@ -63,21 +79,21 @@ jobs:
           cp /tmp/KittyMemory/KittyMemory/MemoryPatch.cpp src_build/KittyMemory/ 2>/dev/null || true
           cp /tmp/KittyMemory/KittyMemory/KittyUtils.cpp src_build/KittyMemory/ 2>/dev/null || true
 
-      - name: Generate font.h and fallback BannerArt.h
+      - name: Generate font.h, fallback BannerArt.h, and iOS runtime helper
         run: |
           python3 - << 'PY'
           import os
 
           if not os.path.exists("src_build/font.h"):
               font_candidates = [
-                  "/System/Library/Fonts/Supplemental/Arial.ttf",
-                  "/System/Library/Fonts/Supplemental/Tahoma.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                  "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
               ]
               fdata = b"\x00\x00\x00\x00"
               for fp in font_candidates:
                   if os.path.exists(fp):
                       fdata = open(fp, "rb").read()
-                      print(f"Using system font: {fp} ({len(fdata)} bytes)")
+                      print(f"Using font: {fp} ({len(fdata)} bytes)")
                       break
               with open("src_build/font.h", "w") as f:
                   f.write("#pragma once\nstatic const unsigned char Custom[] = {\n")
@@ -99,6 +115,17 @@ jobs:
                   f.write(arr("kZyvontLogoJPG", "src_build/assets/logo.jpg") + "\n")
           PY
 
+          cat << 'EOF' > src_build/compat_rt.mm
+          #import <Foundation/Foundation.h>
+          #include <stdint.h>
+          extern "C" __attribute__((weak))
+          int32_t __isPlatformVersionAtLeast(uint32_t platform, uint32_t major, uint32_t minor, uint32_t subminor) {
+              (void)platform;
+              NSOperatingSystemVersion ver = { (NSInteger)major, (NSInteger)minor, (NSInteger)subminor };
+              return [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:ver] ? 1 : 0;
+          }
+          EOF
+
       - name: Inspect and prepare HideMenu-v3.zip
         run: |
           mkdir -p hidemenu_src build_out/Extras
@@ -110,20 +137,21 @@ jobs:
 
       - name: Compile ZyvontMenu.framework (arm64)
         run: |
-          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          SDK="$SDK_PATH"
           OUT_DIR="build_out/ZyvontMenu.framework"
           OBJ_DIR="obj_build"
           mkdir -p "$OUT_DIR" "$OBJ_DIR"
 
-          COMMON_FLAGS="-O2 -arch arm64 -isysroot $SDK -miphoneos-version-min=14.0 -fvisibility=hidden -DkNO_KEYSTONE -Wno-everything -Isrc_build -Isrc_build/Hook -Isrc_build/imgui -Isrc_build/KittyMemory"
+          C_FLAGS="-O2 -target arm64-apple-ios14.0 -isysroot $SDK -fblocks -fvisibility=hidden -DkNO_KEYSTONE -Wno-everything -Isrc_build -Isrc_build/Hook -Isrc_build/imgui -Isrc_build/KittyMemory"
+          CXX_FLAGS="$C_FLAGS -std=gnu++17 -stdlib=libc++ -nostdinc++ -isystem $CXX_INC"
 
-          # Compile C files
-          clang $COMMON_FLAGS -c src_build/fishhook/fishhook.c -o "$OBJ_DIR/fishhook.o"
+          # Compile C
+          clang $C_FLAGS -c src_build/fishhook/fishhook.c -o "$OBJ_DIR/fishhook.o"
 
-          # Compile Obj-C files
-          clang $COMMON_FLAGS -fobjc-arc -c src_build/Stream/HeeeNoScreenShotView.m -o "$OBJ_DIR/HeeeNoScreenShotView.o"
+          # Compile Obj-C
+          clang $C_FLAGS -fobjc-arc -c src_build/Stream/HeeeNoScreenShotView.m -o "$OBJ_DIR/HeeeNoScreenShotView.o"
 
-          # Compile C++ files
+          # Compile C++
           for f in \
             src_build/CheatState/CheatState.cpp \
             src_build/imgui/imgui.cpp \
@@ -134,12 +162,13 @@ jobs:
             src_build/KittyMemory/KittyUtils.cpp; do
             if [ -f "$f" ]; then
               base=$(basename "$f" .cpp)
-              clang++ $COMMON_FLAGS -std=gnu++17 -c "$f" -o "$OBJ_DIR/${base}.o"
+              clang++ $CXX_FLAGS -c "$f" -o "$OBJ_DIR/${base}.o"
             fi
           done
 
-          # Compile Obj-C++ files
+          # Compile Obj-C++
           for f in \
+            src_build/compat_rt.mm \
             src_build/k.mm \
             src_build/ModernMenu.mm \
             src_build/AuthSecurity.mm \
@@ -147,37 +176,47 @@ jobs:
             src_build/KittyMemory/KittyMemory.mm; do
             if [ -f "$f" ]; then
               base=$(basename "$f" .mm)
-              clang++ $COMMON_FLAGS -fobjc-arc -std=gnu++17 -c "$f" -o "$OBJ_DIR/${base}.o"
+              clang++ $CXX_FLAGS -fobjc-arc -c "$f" -o "$OBJ_DIR/${base}.o"
             fi
           done
 
-          # Optional: merge pure ObjC/ObjC++ files from HideMenu-v3.zip if present (without Logos %hook)
+          # Merge non-Logos sources from HideMenu-v3.zip if present
           if [ -d "hidemenu_src" ]; then
             for hf in $(find hidemenu_src -type f \( -name "*.m" -o -name "*.mm" \)); do
               if ! grep -q "%hook" "$hf"; then
                 echo "Merging HideMenu source: $hf"
                 hname="hm_$(basename "$hf" | tr '.' '_')"
                 if [[ "$hf" == *.mm ]]; then
-                  clang++ $COMMON_FLAGS -fobjc-arc -std=gnu++17 -c "$hf" -o "$OBJ_DIR/${hname}.o" || true
+                  clang++ $CXX_FLAGS -fobjc-arc -c "$hf" -o "$OBJ_DIR/${hname}.o" || true
                 else
-                  clang $COMMON_FLAGS -fobjc-arc -c "$hf" -o "$OBJ_DIR/${hname}.o" || true
+                  clang $C_FLAGS -fobjc-arc -c "$hf" -o "$OBJ_DIR/${hname}.o" || true
                 fi
               else
-                echo "Note: $hf uses Logos (%hook); needs Theos or ObjC runtime conversion."
+                echo "Note: $hf uses Logos (%hook)"
               fi
             done
             find hidemenu_src -name "*.dylib" -exec cp {} build_out/Extras/ \; || true
           fi
 
-          # Link into ZyvontMenu.framework
-          clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 \
-            -dynamiclib \
+          # Link Mach-O arm64 Framework with ld64.lld
+          ld64.lld \
+            -arch arm64 \
+            -platform_version ios 14.0 "$SDK_VER" \
+            -dylib \
             -install_name @rpath/ZyvontMenu.framework/ZyvontMenu \
-            -Wl,-headerpad,0x2000 \
-            -framework UIKit -framework Foundation -framework Metal -framework MetalKit \
-            -framework Security -framework QuartzCore -framework CoreGraphics -framework AdSupport \
+            -headerpad 0x2000 \
+            -syslibroot "$SDK" \
+            -L"$SDK/usr/lib" \
+            -F"$SDK/System/Library/Frameworks" \
+            -lSystem -lc++ -lobjc \
+            -framework UIKit -framework Foundation -framework CoreFoundation \
+            -framework Metal -framework MetalKit -framework Security \
+            -framework QuartzCore -framework CoreGraphics -framework AdSupport \
             "$OBJ_DIR"/*.o \
             -o "$OUT_DIR/ZyvontMenu"
+
+          file "$OUT_DIR/ZyvontMenu"
+          ls -lh "$OUT_DIR/ZyvontMenu"
 
           # Create Framework Info.plist
           cat << 'EOF' > "$OUT_DIR/Info.plist"
